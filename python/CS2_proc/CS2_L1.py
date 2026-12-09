@@ -10,6 +10,36 @@ import numpy as np
 import pointCollection as pc
 import pyproj
 from .utils import gaussian
+import h5py
+
+# global attributes of the L1b netCDF files kept in CS2_L1.attrs
+GLOBAL_ATTRS = ['abs_orbit_start', 'abs_orbit_stop', 'rel_time_acs_node_start', 'rel_time_acs_node_stop',
+                'ascending_flag', 'cycle_number', 'rel_orbit_number', 'first_record_lat', 'first_record_lon',
+                'last_record_lat', 'last_record_lon', 'first_record_time', 'last_record_time', 'software_version']
+
+
+def read_global_attrs(filename, names=GLOBAL_ATTRS):
+    '''
+    Selected global attributes of an L1b netCDF file, as python scalars and strings.
+    first/last_record_lat/lon are converted to degrees (the attributes are in
+    microdegrees, unlike lat_20_ku and lon_20_ku, which are in units of 1e-7 degrees).
+    '''
+    out = {}
+    with h5py.File(filename, 'r') as h5f:
+        for name in names:
+            if name not in h5f.attrs:
+                continue
+            val = h5f.attrs[name]
+            if isinstance(val, np.ndarray):
+                val = val.ravel()[0] if val.size else None
+            if isinstance(val, (bytes, np.bytes_)):
+                val = val.decode().strip()
+            elif isinstance(val, np.generic):
+                val = val.item()
+            if name.endswith('_lat') or name.endswith('_lon'):
+                val = val*1.e-6
+            out[name] = val
+    return out
 
 
 class CS2_L1(object):
@@ -19,10 +49,13 @@ class CS2_L1(object):
         self.Ph=Ph
         self.N_samps=None
         self.P_noise=None
+        # bursts that may be processed (set to False for degraded blocks in from_nc)
+        self.burst_ok=None
         if P is not None:
             self.N_samps=P.shape[1]
             self.N_bursts=P.shape[0]
-            self.P_noise=10**(noise_DB/10)
+            self.burst_ok=np.ones(self.N_bursts, dtype=bool)
+            self.P_noise=self.noise_power(noise_DB)
         self.hemisphere=hemisphere
         self.sigma_k=sigma_k
         self.K_smooth = gaussian(np.arange(-4*sigma_k, 4.01*sigma_k), 0, sigma_k)
@@ -32,6 +65,8 @@ class CS2_L1(object):
         self.Ph_edge_correction = np.convolve(np.ones_like(self.six_sigma_pad, dtype=float), self.K_smooth, mode='same')
         self.data={}
         self.filename=None
+        # selected global attributes of the L1b file (see read_global_attrs)
+        self.attrs={}
 
         # constants:
         self.lambda_c = 0.022084  #(m)
@@ -62,6 +97,26 @@ class CS2_L1(object):
             ll2xy = pyproj.Transformer.from_crs(4326, self.EPSG),
             lle2xyz = pyproj.Transformer.from_crs(4326, xyz_EPSG),
         )
+
+    @staticmethod
+    def noise_power(noise_DB, min_power=1.e-20, default_power=5.e-17):
+        '''
+        Convert noise power from dB to linear units.
+
+        Some bursts report (effectively) zero noise power, and the
+        -9999.99 dB fill value converts to zero.  As in the MATLAB code
+        (pick_slope_BD.m), these are replaced with the median noise power
+        of the remaining bursts.
+        '''
+        with np.errstate(under='ignore', over='ignore', invalid='ignore'):
+            P_noise = 10**(np.asarray(noise_DB, dtype=float)/10)
+        bad = ~(P_noise > min_power)
+        if np.any(bad):
+            if np.any(~bad):
+                P_noise[bad] = np.median(P_noise[~bad])
+            else:
+                P_noise[bad] = default_power
+        return P_noise
 
     def xyh2xyz(self, xyh):
         return np.c_[self.xforms['xyh2xyz'].transform(*xyh.T)]
@@ -104,22 +159,60 @@ class CS2_L1(object):
         D_WF = pc.data().from_h5(filename, fields=fields_WF)
         D_scale = pc.data().from_h5(filename, fields=fields_scale)
 
-        D_WF.coherence_waveform_20_ku[D_WF.coherence_waveform_20_ku>2]=np.NaN
-        D_pwr = pc.data().from_h5(filename, fields=['pwr_waveform_20_ku'])
-        D_WF.assign(power = D_pwr.pwr_waveform_20_ku * D_scale.echo_scale_factor_20_ku[:, None] * (2.**D_scale.echo_scale_pwr_20_ku[:, None]))
+        D_WF.coherence_waveform_20_ku[D_WF.coherence_waveform_20_ku>2]=np.nan
+        D_WF.assign(power = D_WF.pwr_waveform_20_ku * D_scale.echo_scale_factor_20_ku[:, None] * (2.**D_scale.echo_scale_pwr_20_ku[:, None]))
         self=CS2_L1( P=D_WF.power,
                  C=D_WF.coherence_waveform_20_ku,
                  Ph=D_WF.ph_diff_waveform_20_ku,
                  noise_DB=D_20hz.noise_power_20_ku,
                  sigma_k = sigma_k,
                  hemisphere=self.hemisphere)
+        # Do not process degraded blocks: block_degraded is the most significant bit
+        # of flag_mcd (the sign bit of the int32), and the product spec says that these
+        # blocks must not be processed.  Also skip bursts with no valid nadir location.
+        flag_mcd = np.asarray(D_20hz.flag_mcd_20_ku)
+        lat = np.asarray(D_20hz.lat_20_ku, dtype=float)
+        self.burst_ok = (flag_mcd >= 0) & np.isfinite(lat) & (lat != 0)
         self.data={'WF':D_WF,'1Hz':D_1hz,'20Hz':D_20hz}
         self.filename=filename
+        self.attrs = read_global_attrs(filename)
+        self.assign_orbit()
         return self
+
+    def assign_orbit(self):
+        '''
+        Assign abs_orbit and ascending to each 20-Hz record (in self.data['20Hz']).
+
+        abs_orbit comes from the file's abs_orbit_start and abs_orbit_stop attributes.
+        CryoSat-2 orbits are numbered from the ascending node, so if a file spans two
+        orbits, the records after the node (rel_time_acs_node_stop seconds before the
+        last record) get abs_orbit_stop.  ascending is 1 where the latitude increases
+        along the track (northbound), 0 where it decreases.
+        '''
+        D = self.data['20Hz']
+        t = np.asarray(D.time_20_ku, dtype=float)
+        orbit = np.zeros(t.size, dtype=np.int32) + int(self.attrs['abs_orbit_start'])
+        if int(self.attrs['abs_orbit_stop']) != int(self.attrs['abs_orbit_start']):
+            t_node = t[-1] - float(self.attrs['rel_time_acs_node_stop'])
+            orbit[t >= t_node] = int(self.attrs['abs_orbit_stop'])
+        lat = np.asarray(D.lat_20_ku, dtype=float)
+        lat = np.where(lat == 0, np.nan, lat)
+        ascending = np.zeros(t.size, dtype=np.int8)
+        if t.size > 1:
+            good = np.isfinite(lat)
+            if np.sum(good) > 1:
+                # latitude rate from the valid records (gaps are interpolated over)
+                dlat = np.gradient(np.interp(t, t[good], lat[good]), t)
+                ascending = (dlat > 0).astype(np.int8)
+        D.assign(abs_orbit=orbit, ascending=ascending)
 
     def get_SC_coords(self):
 
         D_20hz = self.data['20Hz']
+
+        # a latitude of exactly zero marks a missing location
+        D_20hz.lat_20_ku[D_20hz.lat_20_ku == 0] = np.nan
+        D_20hz.lon_20_ku[~np.isfinite(D_20hz.lat_20_ku)] = np.nan
 
         lle=np.c_[D_20hz.lat_20_ku, D_20hz.lon_20_ku, D_20hz.alt_20_ku]
         x_SC = self.lle2xyz(lle)

@@ -36,7 +36,7 @@ def hermite_design_matrix(x_in, x0_in, c=0):
     G=sp.coo_matrix((x_in.size, x0_in.size))
     # force the first segment to have zero second derivative at 0
     rows=np.flatnonzero(c_herm==0)
-    if np.any(rows):
+    if len(rows) > 0:
         h=hermite(x_rel[rows,0]); 
         P0=np.array([1, 0, 0]).reshape((1,3))
         P1=np.array([0, 1, 0]).reshape((1,3))
