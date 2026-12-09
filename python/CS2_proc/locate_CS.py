@@ -38,9 +38,8 @@ def locate_returns(D_L1b, D_ret, **params):
     if 'geod' not in params:
         params['geod']=pyproj.Geod(ellps='WGS84')
 
-    D_20Hz.lat_20_ku[D_20Hz.lat_20_ku == 0] = np.NaN;
-    D_20Hz.lon_20_ku[~np.isfinite(D_20Hz.lat_20_ku)] = np.NaN;
-    
+    # (bursts with lat==0 are set to NaN in CS2_L1.get_SC_coords and skipped by the pickers)
+
     #[CP.xps_sc,CP.yps_sc]=fwd_projection(D.lat_20_ku(:),D.lon_20_ku(:)); #polar stereographic
     #CP.h_sc=reshape(D.alt_20_ku(:), j, k);
     #calculate range

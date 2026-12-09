@@ -12,11 +12,13 @@ import sys
 import re
 import os
 import glob
+import json
+import h5py
 
 def make_filenames(args, L1_file):
 
     # Outputs will be stored by year
-    CS2_re=re.compile('SIN_1B_(\d{4})(\d\d)(\d\d)T')
+    CS2_re=re.compile(r'SIN_1B_(\d{4})(\d\d)(\d\d)T')
     year=CS2_re.search(L1_file).group(1)
 
     # make output directories
@@ -26,14 +28,33 @@ def make_filenames(args, L1_file):
         temp=[args.retrack_base]+subs
         dirs[name]=os.path.join(*temp)
 
+    # exist_ok: parallel jobs may create the same year directory at the same time
     for thedir in dirs.values():
-        if not os.path.isdir(thedir):
-            os.mkdir(thedir)
+        os.makedirs(thedir, exist_ok=True)
 
     # define output files
     out_files={'swath':os.path.join(dirs['swath'], os.path.basename(L1_file).replace('.nc','_swath.h5')),
                 'POCA':os.path.join(dirs['POCA'],  os.path.basename(L1_file).replace('.nc','_POCA.h5'))}
     return out_files
+
+def options_from_args(args):
+    '''processing options (see CS2_proc.process_L1.DEFAULT_OPTIONS) from the command-line arguments'''
+    return {'POCA_envelope_peaks': args.POCA_envelope_peaks,
+            'POCA_envelope_extrapolate': not args.POCA_no_envelope_extrapolation,
+            'swath_max_gap': args.swath_max_gap,
+            'swath_bridge_phase_jumps': args.swath_bridge_phase_jumps}
+
+def add_processing_args(parser):
+    '''command-line arguments for the processing options, shared with proc_CS2_archive.py'''
+    parser.add_argument('--POCA_envelope_peaks', type=str, default='rms', choices=['rms', 'mean'],
+                        help='power peaks that define the POCA power envelope must exceed half of the rms (python) or the mean (MATLAB) of the smoothed power')
+    parser.add_argument('--POCA_no_envelope_extrapolation', action='store_true',
+                        help='reject POCA candidates after the last power-envelope peak (MATLAB behavior)')
+    parser.add_argument('--swath_max_gap', type=int, default=0,
+                        help='merge swath segments separated by up to this many samples (MATLAB: 4)')
+    parser.add_argument('--swath_bridge_phase_jumps', action='store_true',
+                        help='with --swath_max_gap, also merge across phase jumps (MATLAB behavior), not only across low-coherence gaps')
+    return parser
 
 def make_queue(args, argv):
 
@@ -56,6 +77,13 @@ def __main__():
                           fromfile_prefix_chars="@")
     parser.add_argument('--hemisphere','-H', type=int, default=-1)
     parser.add_argument('--DEM_file','-D', type=str, required=True)
+    parser.add_argument('--fallback_DEM_file', type=str, action='append',
+                        help='DEM used where DEM_file has no data (may be repeated, in priority order).  '
+                             'Should cover all land around the ice, e.g. a filled ArcticDEM mosaic.')
+    parser.add_argument('--geoid_file','-G', type=str,
+                        help='geoid grid in the DEM projection, used as the reference height where no DEM has data.  '
+                             'Use only if the DEMs cover all land, so that the geoid is used only over water.')
+    add_processing_args(parser)
     parser.add_argument('--L1_file', type=str)
     parser.add_argument('--queue_glob','-q', type=str, nargs='+')
     parser.add_argument('--retrack_base','-b', type=str, default='.')
@@ -72,43 +100,29 @@ def __main__():
         if os.path.isfile(out_file):
             os.remove(out_file)
 
-    # read the L1 file
-    D_L1 = CS2p.CS2_L1(hemisphere=args.hemisphere).from_nc(args.L1_file)
-    # assign time (note that this is TAI, not UTC, different from UTC by +32 seconds)
-    D_L1.data['20Hz'].assign(time=D_L1.data['20Hz'].time_20_ku/24/3600/365.25+2000)
-    D_L1.get_SC_coords()
+    DEM_files = [args.DEM_file] + (args.fallback_DEM_file or [])
+    options = options_from_args(args)
+    result = CS2p.process_L1_file(args.L1_file, args.hemisphere, DEM_files,
+                                  geoid_file=args.geoid_file, **options)
+    for message in result['messages']:
+        print(f"{args.L1_file}: {message}")
 
-    # process the swath data, store in D_ambig
-    D_ambig=[]
-    D_sw = CS2p.proc_swath_bursts(D_L1)
-    D_ambig += [CS2p.locate_returns(D_L1, D_sw)]
-
-    # process the POCA data, store in D_ambig
-    D_POCA = CS2p.pick_bursts(D_L1, C_min=0.75)
-    D_ambig += [CS2p.locate_returns(D_L1, D_POCA)]
-
-    # read the DEM for the swath and POCA data
-    CS2p.get_DEM(D_ambig, args.DEM_file)
-
-    # select ambiguities based on the DEM
-    D_sw = CS2p.select_ambiguity(D_sw, D_ambig[0])
-    D_POCA = CS2p.select_ambiguity(D_POCA, D_ambig[1])
-
-    # write the POCA data to an indexed h5 (100-km bins)
-    if D_POCA is None:
-        print(f"No POCA points found for {args.L1_file}")
-    else:
-        D_POCA.assign(time=D_L1.data['20Hz'].time[D_POCA.burst.astype(int)])
-        pc.indexedH5.data(bin_W=[1.e5, 1.e5]).to_file(D_POCA, out_files['POCA'])
-
-    if D_sw is None:
-        print(f"No swath points found for {args.L1_file}")
-    else:
-        # reduce the swath data to 1 point every ~200 m
-        D_sw_r = CS2p.reduce_swath(D_sw, D_L1.dYdPhi)
-        D_sw_r.assign(time=D_L1.data['20Hz'].time[D_sw_r.burst.astype(int)])
-        # write the swath data to an indexed h5 (100-km bins)
-        pc.indexedH5.data(bin_W=[1.e5, 1.e5]).to_file(D_sw_r, out_files['swath'])
+    meta = {'L1b_file': os.path.basename(args.L1_file),
+            'DEM_files': json.dumps(DEM_files),
+            'geoid_file': args.geoid_file or '',
+            'processing_options': json.dumps(result['options']),
+            'CS2_proc_commit': CS2p.provenance.commit_string() or '',
+            **{'L1b_'+key: val for key, val in result['attrs'].items()}}
+    for kind in ['POCA', 'swath']:
+        D = result[kind]
+        if D is None:
+            print(f"No {kind} points found for {args.L1_file}")
+            continue
+        # write the data to an indexed h5 (100-km bins)
+        pc.indexedH5.data(bin_W=[1.e5, 1.e5]).to_file(D, out_files[kind])
+        with h5py.File(out_files[kind], 'r+') as h5f:
+            for key, val in meta.items():
+                h5f.attrs[key] = val
 
 if __name__=='__main__':
     __main__()

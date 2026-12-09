@@ -30,7 +30,7 @@ def bin_spread(z, ind, sorted=False):
         zs=z0[ii]
     N=len(z0)
     C=np.arange(0.5, N)/N
-    pp=np.interp(np.array([0.14, 0.5, 0.86]), C, zs)
+    pp=np.interp(np.array([0.16, 0.5, 0.84]), C, zs)
     # need to find the indexes bounding the median
     if np.mod(N,2)==0:
         iMed = np.floor(N/2).astype(int)+np.array([-1, 0])
